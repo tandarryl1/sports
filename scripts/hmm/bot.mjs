@@ -32,6 +32,7 @@ export const DEFAULTS = {
   costBps: 10,          // fees + slippage per side
   allowShort: true,
   maxLeverage: 1,       // notional cap as a multiple of equity
+  stopMode: "intrabar",  // "intrabar": a resting stop order fills during the bar; "close": stop checked on the close, exit next open
   kellyPriorN: 10,      // pseudo-trades of prior (50% win, 1:1 payoff → Kelly 0) to shrink toward
   kellyWindow: 100,     // Kelly uses the last N closed trades of the same setup
   startEquity: 10000,
@@ -208,13 +209,13 @@ export function run(bars, cfg = {}) {
         const k = kelly(hist, { priorN: c.kellyPriorN });
         const notional = positionSize(equity, k.halfKelly, stopPct, c.maxLeverage);
         pos = { side: pending.side, setup: pending.setup, entry: bar.open, entryBar: i, notional, confidence: pending.confidence,
-          halfKelly: k.halfKelly, stop: bar.open - pending.side * stopDist, best: bar.open, atr: pending.atr };
+          halfKelly: k.halfKelly, entryEquity: equity, stop: bar.open - pending.side * stopDist, best: bar.open, atr: pending.atr };
       }
       pending = null;
     }
 
     // 2) intrabar stop (gap-through fills at the open)
-    if (pos) {
+    if (pos && c.stopMode !== "close") {
       const hit = pos.side > 0 ? bar.low <= pos.stop : bar.high >= pos.stop;
       if (hit) {
         const px = pos.side > 0 ? Math.min(bar.open, pos.stop) : Math.max(bar.open, pos.stop);
@@ -270,6 +271,7 @@ export function run(bars, cfg = {}) {
 export function decide(i, rd, { bars, E, ATR, pos, lastSqueeze, c }) {
   const bar = bars[i], p = rd.probs, thr = c.threshold;
   if (pos) {
+    if (c.stopMode === "close" && (pos.side > 0 ? bar.close <= pos.stop : bar.close >= pos.stop)) return { type: "exit", reason: "stop" };
     if (i - pos.entryBar >= c.maxHold) return { type: "exit", reason: "max hold" };
     if (p.CHOP >= thr) return { type: "exit", reason: "chop" };
     if (pos.side > 0 && p.TREND_DOWN >= thr) return { type: "exit", reason: "regime flipped down" };

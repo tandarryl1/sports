@@ -123,6 +123,35 @@ node scripts/hmm-bot.mjs --synthetic --mode backtest       # offline demo on a s
 ```
 HMM posteriors are often very confident (on simulated data, more than 90% of bars clear 80%). Treat the gate as a minimum, not a guarantee. Backtests are not live results.
 
+### Trading stocks on Robinhood
+`robinhood/trader.py` runs the HMM bot on **SPY, QQQ, IWM, AAPL, MSFT, NVDA, AMZN, GOOGL, META and TSLA**. Change the list with `--tickers`.
+
+- **Each run:** it fetches daily prices (Yahoo Finance) and builds today's plan with `scripts/hmm-stocks.mjs`. It then compares the plan with what the bot holds at Robinhood and places the orders needed to match.
+- **Long-only:** Robinhood can't short stocks, so TREND DOWN and CHOP mean exit and stay in cash.
+- **Entries:** TREND UP (≥ 80% confidence, price above its 20-day EMA) and SQUEEZE breakouts to the upside.
+- **Sizing:** each ticker gets an equal share of `--capital`. The plan's Half-Kelly weight sets how much of that share to buy, so the bot never uses margin.
+- **Stops:**
+  - **Default:** buys fractional shares by dollar amount. Robinhood has no stop orders on fractional shares, so the trailing stop is checked on each daily close, and the backtest uses the same rule.
+  - **`--whole-shares`:** buys whole shares and keeps a real GTC stop-loss order at Robinhood, raised as the trailing stop moves up.
+- **Your own shares are safe:** the bot only sells shares it bought itself. It tracks them in `robinhood/state.json`, so shares you already own are never touched.
+
+> ⚠️ **Unofficial API.** Robinhood has no official stock-trading API. This uses the community `robin_stocks` library, which signs in as you. It can break without notice, and Robinhood may restrict accounts it sees as automated. Start with the dry run, then a small `--capital`. Nothing here is financial advice.
+
+```sh
+pip install -r robinhood/requirements.txt          # Python 3.9+, and Node 22 for the model
+python robinhood/trader.py --offline               # dry run, no login
+python robinhood/trader.py                         # dry run against your real account (read-only)
+python robinhood/trader.py --live --capital 5000   # real orders, using at most $5,000
+python robinhood/trader.py --live --capital 5000 --whole-shares --max-order 1000
+```
+- **Login:** set `RH_USERNAME` and `RH_PASSWORD`. Also set `RH_MFA_SECRET`, your authenticator setup key, if you use 2FA through an app. The first login may need approval in the Robinhood app; after that, `robin_stocks` reuses the saved session.
+- **When orders go out:** live orders are only sent during regular hours, from 5 minutes after the open to 15 minutes before the close. Run it once each trading morning. For example, with cron on your computer (assuming its clock is on Eastern time):
+  ```
+  45 9 * * 1-5  cd /path/to/sports && python3 robinhood/trader.py --live --capital 5000 >> robinhood/cron.log 2>&1
+  ```
+- **Files:** every order is appended to `robinhood/trades.log`.
+- **Tests:** `python3 -m unittest discover robinhood`.
+
 ## Deploy
 `.github/workflows/pages.yml` fetches fresh data every 3 hours (and on every push to `main`) and publishes `site/` to GitHub Pages.
 One-time setup: **Settings → Pages → Build and deployment → Source: GitHub Actions**.

@@ -111,3 +111,34 @@ test("CSV parsing", () => {
   assert.equal(bars.length, 2);
   assert.deepEqual(bars[1], { time: "2024-01-03", open: 10.5, high: 12, low: 10, close: 11 });
 });
+
+test("stock plan: Yahoo parsing drops an unfinished session", async () => {
+  const { parseYahoo } = await import("../scripts/hmm-stocks.mjs");
+  const day = 86400, t0 = 1_700_000_000;
+  const json = { chart: { result: [{ timestamp: [t0, t0 + day, t0 + 2 * day],
+    indicators: { quote: [{ open: [1, 2, 3], high: [1.5, 2.5, 3.5], low: [0.5, 1.5, null], close: [1.2, 2.2, 3.2] }] },
+    meta: { currentTradingPeriod: { regular: { start: t0 + day - 100, end: t0 + day + 23400 } } } }] } };
+  // during the session: the bar with a null is skipped and the open session's bar is dropped
+  assert.equal(parseYahoo(json, (t0 + day + 100) * 1000).length, 1);
+  // after the close the bar is kept
+  assert.equal(parseYahoo(json, (t0 + day + 30000) * 1000).length, 2);
+});
+
+test("stock plan: long-only, close-checked stops, actions follow the engine", async () => {
+  const { planFor, STOCK_CONFIG } = await import("../scripts/hmm-stocks.mjs");
+  const { bars } = synthetic(1200, 23);
+  const res = run(bars, { ...STOCK_CONFIG, restarts: 2 });
+  assert.ok(res.trades.every(t => t.side === "long"));
+  assert.ok(res.trades.filter(t => t.reason === "stop").every(t => {
+    const i = bars.findIndex(b => b.time === t.exitTime); return Math.abs(t.exit - bars[i].open) < 1e-9; // exit at the next open
+  }));
+  const p = planFor("TEST", res, bars);
+  assert.ok(["BUY", "HOLD", "SELL", "SKIP", "FLAT"].includes(p.action));
+  if (p.action === "BUY") { assert.ok(p.weight > 0 && p.weight <= 1 && p.stop < p.close && p.signalConfidence !== undefined); }
+  if (p.action === "HOLD") assert.ok(p.weight > 0 && p.weight <= 1);
+  // replay each bar's plan: any BUY must come from a ≥ 80% regime or an armed squeeze breakout
+  for (let n = 900; n < 1200; n += 25) {
+    const r = run(bars.slice(0, n), { ...STOCK_CONFIG, restarts: 2 }), q = planFor("T", r, bars.slice(0, n));
+    if (q.action === "BUY" && q.setup === "TREND_UP") assert.ok(q.probs.TREND_UP >= 0.8);
+  }
+});

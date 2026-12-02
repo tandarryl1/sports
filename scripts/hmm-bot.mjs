@@ -19,23 +19,6 @@ import { parseArgs } from "node:util";
 import { readFile, writeFile } from "node:fs/promises";
 import { run, summarize, synthetic, REGIMES } from "./hmm/bot.mjs";
 
-const { values: o } = parseArgs({
-  options: {
-    mode: { type: "string", default: "signal" },
-    symbol: { type: "string", default: "BTC-USD" },
-    granularity: { type: "string", default: "86400" },
-    bars: { type: "string", default: "2000" },
-    csv: { type: "string" },
-    synthetic: { type: "boolean", default: false },
-    threshold: { type: "string", default: "0.8" },
-    equity: { type: "string", default: "10000" },
-    "cost-bps": { type: "string", default: "10" },
-    "max-leverage": { type: "string", default: "1" },
-    "no-short": { type: "boolean", default: false },
-    out: { type: "string" },
-  },
-});
-
 /** Coinbase Exchange public candles, newest-first pages of up to 300; returned oldest first. */
 export async function coinbaseBars(symbol, granularity, count) {
   const out = new Map();
@@ -72,6 +55,22 @@ export function parseCsv(text) {
 const pct = x => (x == null ? "–" : `${(x * 100).toFixed(1)}%`);
 
 async function main() {
+  const { values: o } = parseArgs({
+    options: {
+      mode: { type: "string", default: "signal" },
+      symbol: { type: "string", default: "BTC-USD" },
+      granularity: { type: "string", default: "86400" },
+      bars: { type: "string", default: "2000" },
+      csv: { type: "string" },
+      synthetic: { type: "boolean", default: false },
+      threshold: { type: "string", default: "0.8" },
+      equity: { type: "string", default: "10000" },
+      "cost-bps": { type: "string", default: "10" },
+      "max-leverage": { type: "string", default: "1" },
+      "no-short": { type: "boolean", default: false },
+      out: { type: "string" },
+    },
+  });
   const gran = +o.granularity;
   let bars, source;
   if (o.synthetic) { bars = synthetic(+o.bars).bars; source = "synthetic"; }
