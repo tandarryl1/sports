@@ -96,6 +96,33 @@ FEED=nba LEAGUES=nba node scripts/kalshi-latency.mjs
 
 `.github/workflows/crypto-bot.yml` runs it for about 5h40m every 6 hours. While running it pushes a snapshot to the `live-crypto` branch every 2 minutes, which the app's **Crypto Bot** tab shows next to live Coinbase prices. Each session is committed to `site/crypto/`. Settings: `EDGE`, `QTY`, `MAX_PER_EVENT`, `JUMP_BPS`, `ASSETS`.
 
+## HMM Regime Bot
+`scripts/hmm-bot.mjs` is a paper-only trading bot. It never places orders. A 4-state **hidden Markov model** sorts the market into one of four regimes, and each regime has its own playbook:
+
+| Regime | What the bot does |
+|---|---|
+| **TREND UP** | Looks for longs: enters when the regime is confirmed and price is above its 20-bar EMA. |
+| **TREND DOWN** | Looks for shorts: enters when the regime is confirmed and price is below its 20-bar EMA. |
+| **CHOP** | Sideways market: no new entries, and any open trade is closed. |
+| **SQUEEZE** | Volatility compression: arms a breakout trade. If price closes beyond the prior 20-bar high or low within 5 bars, it enters in that direction. |
+
+- **Model:** a Gaussian HMM with diagonal covariances, fitted by Baum–Welch with k-means++ starts and several restarts (`scripts/hmm/hmm.mjs`). It reads five features: 20-bar momentum (t-stat), 5-bar momentum, Kaufman efficiency ratio, Bollinger bandwidth against its 120-bar median, and volatility against its 120-bar median. Hidden states are named by matching their mean features to the regimes (highest momentum → TREND UP, tightest bands → SQUEEZE, and so on).
+- **80% confidence gate:** a regime can trigger an entry, or force an exit, only when its *filtered* probability is ≥ 80%. Filtered probability uses only data up to the current bar. Change the gate with `--threshold`.
+- **Half-Kelly sizing:** for each setup, the bot looks at its last 100 closed trades and computes f* = p − (1 − p)/b, where p is the win rate and b is average win ÷ average loss. It then risks **f*/2** of equity, so notional = equity × f*/2 ÷ stop distance, capped at `--max-leverage` (default 1×).
+  - p and b are shrunk toward a break-even prior worth 10 trades, so a new setup starts at size 0.
+  - Trades at size 0 are tracked as *shadow* trades, so the setup's statistics still build up. Once it shows an edge, it gets capital.
+- **Exits:** initial stop at 2 ATR, trailing stop at 3 ATR, a confident CHOP or opposite-trend reading, or 60 bars.
+- **No look-ahead:** the HMM is refit every 50 bars on the last 750, and fills happen at the next bar's open, with 10 bps cost per side. A test checks that a shorter history gives identical readings and trades.
+
+```sh
+node scripts/hmm-bot.mjs                                   # current regime + next action, BTC-USD daily from Coinbase
+node scripts/hmm-bot.mjs --mode backtest --out report.json # walk-forward backtest
+node scripts/hmm-bot.mjs --symbol ETH-USD --granularity 3600
+node scripts/hmm-bot.mjs --csv prices.csv --no-short       # any market: time,open,high,low,close
+node scripts/hmm-bot.mjs --synthetic --mode backtest       # offline demo on a simulated regime-switching market
+```
+HMM posteriors are often very confident (on simulated data, more than 90% of bars clear 80%). Treat the gate as a minimum, not a guarantee. Backtests are not live results.
+
 ## Deploy
 `.github/workflows/pages.yml` fetches fresh data every 3 hours (and on every push to `main`) and publishes `site/` to GitHub Pages.
 One-time setup: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
