@@ -4,9 +4,7 @@ site/data-version.json
 node_modules/
 site/latency/live.json
 site/crypto/live.json
-robinhood/state.json
-robinhood/state.json.tmp
-robinhood/plan.json
-robinhood/trades.log
 __pycache__/
-robinhood/cron.log
+paper/
+.pytest_cache/
+desk/.venv/

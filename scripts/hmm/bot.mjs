@@ -29,9 +29,22 @@ export const DEFAULTS = {
   stopAtr: 2,           // initial stop distance
   trailAtr: 3,          // trailing stop distance (only ever tightens)
   maxHold: 60,          // bars
-  costBps: 10,          // fees + slippage per side
+  costBps: 10,          // fees per side
+  slippageBps: 5,       // adverse slippage on every fill
+  stopSlippageBps: 25,  // extra adverse slippage when a stop fills (gaps)
   allowShort: true,
-  maxLeverage: 1,       // notional cap as a multiple of equity
+  maxLeverage: 1,       // notional cap per position, as a multiple of its ticker's equal share of equity
+  maxRiskPct: 0.01,     // SIZER: a stop-out may lose at most 1% of equity (caps Half-Kelly)
+  maxPositions: Infinity, // open positions across all tickers (always ≤ 1 per ticker)
+  dailyLossLimit: 0.03, // GUARD: no new entries after equity falls 3% in a day
+  maxDrawdownKill: 0.2, // GUARD: kill switch at a 20% drawdown from the peak (flatten, stop)
+  killFrom: null,       // GUARD: manual kill switch from this time on
+  macroDrop: 0.025,     // CHIEF: market drop that vetoes new entries ...
+  macroBars: 1,         //        ... measured over this many bars
+  macroCooldown: 3,     //        ... for this many bars
+  marketSymbol: null,   // series used by CHIEF (single-asset runs default to the asset itself)
+  tradeFrom: null,      // before this time, trades are tracked at zero size only (paper account start)
+  precomputed: null,    // {SYM: {readings, fits}} from regimeReadings(), to skip refitting
   stopMode: "intrabar",  // "intrabar": a resting stop order fills during the bar; "close": stop checked on the close, exit next open
   kellyPriorN: 10,      // pseudo-trades of prior (50% win, 1:1 payoff → Kelly 0) to shrink toward
   kellyWindow: 100,     // Kelly uses the last N closed trades of the same setup
@@ -160,111 +173,193 @@ export function kelly(returns, { priorN = 10 } = {}) {
 }
 
 /**
- * Position size. Half-Kelly gives the fraction of equity to risk; the stop distance turns
- * that into notional: notional = equity × halfKelly ÷ stop%, capped at maxLeverage × equity.
+ * SIZER. The risk budget for one position is min(Half-Kelly, maxRiskPct) of equity. Notional is
+ * set so that a stop-out, after fees and modelled slippage, loses at most that budget:
+ *   notional = equity × risk ÷ lossPerDollar, capped at `cap` (the ticker's sleeve × leverage),
+ * where lossPerDollar = stop distance % + round-trip fees + entry/exit slippage + stop gap.
  */
-export function positionSize(equity, halfKelly, stopPct, maxLeverage = 1) {
-  if (!(halfKelly > 0) || !(stopPct > 0)) return 0;
-  return Math.min(equity * maxLeverage, (equity * halfKelly) / stopPct);
+export function positionSize(equity, riskFraction, lossPerDollar, cap = Infinity) {
+  if (!(riskFraction > 0) || !(lossPerDollar > 0) || !(equity > 0)) return 0;
+  return Math.min(cap, (equity * riskFraction) / lossPerDollar);
 }
 
-// ------------------------------------------------------------------ engine
-/**
- * Walk-forward run over `bars` ({time, open, high, low, close}). Returns per-bar regime
- * readings, every trade (including zero-size "shadow" trades taken while Kelly says 0, so the
- * setup's statistics keep updating), the equity curve, and the decision on the last bar.
- */
-export function run(bars, cfg = {}) {
-  const c = { ...DEFAULTS, ...cfg };
-  const F = features(bars, c), E = ema(bars.map(b => b.close), c.lookback), ATR = atr(bars, c.atrLen);
-  const firstRow = F.findIndex(r => r);
-  const readings = new Array(bars.length).fill(null);
-  const trades = [], equityCurve = [];
-  const fits = [];
-  let model = null, labels = null, sc = null, post = null, lastFit = -Infinity;
-  let equity = c.startEquity, pos = null, pending = null, lastSqueeze = -Infinity;
-  const costRate = c.costBps / 1e4;
+/** Modelled loss per $1 of notional if the stop is hit (stop distance + all costs). */
+export function lossPerDollar(stopPct, c) {
+  return stopPct + (2 * c.costBps + 2 * c.slippageBps + c.stopSlippageBps) / 1e4;
+}
 
-  const closePos = (i, price, reason) => {
-    const gross = pos.side * (price / pos.entry - 1);
-    const ret = gross - 2 * costRate;
+// ------------------------------------------------------------------ regime readings
+/** Walk-forward HMM regime reading for every bar (independent of any positions). */
+export function regimeReadings(bars, cfg = {}) {
+  const c = { ...DEFAULTS, ...cfg };
+  const F = features(bars, c);
+  const firstRow = F.findIndex(r => r);
+  const readings = new Array(bars.length).fill(null), fits = [];
+  if (firstRow < 0) return { readings, fits };
+  let model = null, labels = null, sc = null, post = null, lastFit = -Infinity;
+  for (let i = firstRow; i < bars.length; i++) {
+    if (!F[i] || i - firstRow + 1 < c.minTrain) continue;
+    if (i - lastFit >= c.refitEvery || !model) {
+      const start = Math.max(firstRow, i - c.trainBars + 1);
+      const rows = F.slice(start, i + 1).filter(Boolean);
+      sc = scaler(rows);
+      const X = rows.map(sc.apply);
+      const res = fit(X, 4, { restarts: c.restarts, seed: c.seed + i, warm: model && model.D === X[0].length ? model : null });
+      model = res.model;
+      // label using raw-unit state means (undo the scaling)
+      labels = labelStates(model.mu.map(m => m.map((v, d) => v * sc.sd[d] + sc.mu[d])));
+      post = forward(model, X).alpha.at(-1);
+      lastFit = i;
+      fits.push({ bar: i, time: bars[i].time, ll: res.ll, iterations: res.iter, labels,
+        states: model.mu.map((m, k) => ({ regime: labels[k], mean: Object.fromEntries(FEATURES.map((f, d) => [f, +(m[d] * sc.sd[d] + sc.mu[d]).toFixed(4)])),
+          persistence: +model.A[k][k].toFixed(3) })) });
+    } else {
+      post = filterStep(model, post, sc.apply(F[i]));
+    }
+    const probs = regimeProbs(post, labels);
+    const regime = REGIMES.reduce((a, b) => (probs[b] > probs[a] ? b : a));
+    readings[i] = { time: bars[i].time, regime, confidence: probs[regime], probs };
+  }
+  return { readings, fits };
+}
+
+// ------------------------------------------------------------------ portfolio engine
+/**
+ * Walk-forward paper portfolio over several tickers ({SYM: bars}), at most one position per
+ * ticker. Each bar: fill yesterday's decisions at the open (with fees and adverse slippage),
+ * run resting stops, mark to market, update the guards, then decide for the next open.
+ *
+ * GUARD   daily loss shutdown (no new entries after equity falls dailyLossLimit in a day),
+ *         kill switch (manual from `killFrom`, or automatic at maxDrawdownKill from the peak):
+ *         flattens everything and blocks entries for good.
+ * CHIEF   market monitor: a drop of macroDrop or more over macroBars bars of the market series
+ *         (marketSymbol / marketBars) vetoes new entries for macroCooldown bars.
+ * SIZER   see positionSize(). Entries whose stop or ATR is missing are rejected.
+ * Every entry signal is logged as ACCEPTED, SKIPPED (Half-Kelly is 0: tracked as a zero-size
+ * shadow trade) or VETOED (with the rule that blocked it); exits are logged too.
+ */
+export function runPortfolio(series, cfg = {}) {
+  const c = { ...DEFAULTS, ...cfg };
+  const syms = Object.keys(series);
+  const S = {};
+  for (const s of syms) {
+    const bars = series[s];
+    const { readings, fits } = c.precomputed?.[s] ?? regimeReadings(bars, c);
+    S[s] = { bars, readings, fits, idx: new Map(bars.map((b, i) => [b.time, i])), E: ema(bars.map(b => b.close), c.lookback),
+      ATR: atr(bars, c.atrLen), pos: null, pending: null, lastSqueeze: -Infinity, lastClose: null };
+  }
+  const mkt = c.marketBars || (c.marketSymbol && series[c.marketSymbol]) || null;
+  const mktIdx = mkt ? new Map(mkt.map((b, i) => [b.time, i])) : null;
+  const times = [...new Set(syms.flatMap(s => series[s].map(b => b.time)))].sort();
+  const fee = c.costBps / 1e4, slip = c.slippageBps / 1e4, gap = c.stopSlippageBps / 1e4;
+  const sleeveFrac = 1 / syms.length;
+  const trades = [], decisions = [], equityCurve = [], alerts = [];
+  let equity = c.startEquity, peak = equity, killed = null, macroUntil = -1, dayKey = null, dayStart = equity;
+
+  const mtm = () => equity + syms.reduce((a, s) => { const p = S[s].pos; return p ? a + p.notional * p.side * (S[s].lastClose / p.entry - 1) : a; }, 0);
+  const closePos = (s, i, rawPx, reason, isStop) => {
+    const st = S[s], pos = st.pos, bar = st.bars[i];
+    const px = rawPx * (1 - pos.side * (slip + (isStop ? gap : 0)));
+    const ret = pos.side * (px / pos.entry - 1) - 2 * fee;
     const pnl = pos.notional * ret;
     equity += pnl;
-    trades.push({ setup: pos.setup, side: pos.side > 0 ? "long" : "short", entryTime: bars[pos.entryBar].time, exitTime: bars[i].time,
-      entry: pos.entry, exit: price, bars: i - pos.entryBar, ret, notional: pos.notional, pnl, reason, confidence: pos.confidence,
-      halfKelly: pos.halfKelly, shadow: pos.notional === 0 });
-    pos = null;
+    trades.push({ symbol: s, setup: pos.setup, side: pos.side > 0 ? "long" : "short", entryTime: st.bars[pos.entryBar].time, exitTime: bar.time,
+      entry: pos.entry, exit: px, bars: i - pos.entryBar, ret, notional: pos.notional, pnl, fees: pos.notional * 2 * fee,
+      reason, confidence: pos.confidence, halfKelly: pos.halfKelly, riskBudget: pos.riskBudget, entryEquity: pos.entryEquity, shadow: pos.notional === 0 });
+    if (!pos.shadow) decisions.push({ time: bar.time, symbol: s, type: "EXIT", status: "FILLED", reason, price: px, pnl });
+    st.pos = null;
   };
 
-  for (let i = 0; i < bars.length; i++) {
-    const bar = bars[i];
-
-    // 1) execute yesterday's decision at today's open
-    if (pending) {
-      if (pending.type === "exit" && pos) closePos(i, bar.open, pending.reason);
-      else if (pending.type === "enter" && !pos) {
-        const stopDist = c.stopAtr * pending.atr;
-        const stopPct = stopDist / bar.open;
-        const hist = trades.filter(t => t.setup === pending.setup).slice(-c.kellyWindow).map(t => t.ret);
-        const k = kelly(hist, { priorN: c.kellyPriorN });
-        const notional = positionSize(equity, k.halfKelly, stopPct, c.maxLeverage);
-        pos = { side: pending.side, setup: pending.setup, entry: bar.open, entryBar: i, notional, confidence: pending.confidence,
-          halfKelly: k.halfKelly, entryEquity: equity, stop: bar.open - pending.side * stopDist, best: bar.open, atr: pending.atr };
+  for (let ti = 0; ti < times.length; ti++) {
+    const t = times[ti];
+    // ---- A: fills, stops, marks
+    for (const s of syms) {
+      const st = S[s], i = st.idx.get(t);
+      if (i === undefined) continue;
+      const bar = st.bars[i];
+      if (st.pending) {
+        const pd = st.pending; st.pending = null;
+        if (pd.type === "exit" && st.pos) closePos(s, i, bar.open, pd.reason, false);
+        else if (pd.type === "enter" && !st.pos) {
+          const entry = bar.open * (1 + pd.side * slip);
+          const stopDist = c.stopAtr * pd.atr, stopPct = stopDist / bar.open;
+          const k = kelly(trades.filter(x => x.setup === pd.setup).slice(-c.kellyWindow).map(x => x.ret), { priorN: c.kellyPriorN });
+          const risk = Math.min(k.halfKelly, c.maxRiskPct);
+          const eqNow = mtm();
+          const warmup = c.tradeFrom && t < c.tradeFrom;
+          const notional = warmup ? 0 : positionSize(eqNow, risk, lossPerDollar(stopPct, c), eqNow * sleeveFrac * c.maxLeverage);
+          if (!(stopPct > 0) || !Number.isFinite(stopPct)) {
+            decisions.push({ time: t, symbol: s, type: "ENTRY", setup: pd.setup, status: "VETOED", reason: "missing stop / risk assumptions" });
+          } else {
+            st.pos = { side: pd.side, setup: pd.setup, entry, entryBar: i, notional, confidence: pd.confidence, halfKelly: k.halfKelly,
+              riskBudget: notional * lossPerDollar(stopPct, c), entryEquity: eqNow, stop: bar.open - pd.side * stopDist, best: bar.open, atr: pd.atr, shadow: notional === 0 };
+            decisions.push({ time: t, symbol: s, type: "ENTRY", setup: pd.setup, side: pd.side > 0 ? "long" : "short", confidence: pd.confidence,
+              status: notional > 0 ? "ACCEPTED" : "SKIPPED", reason: notional > 0 ? `risking ${(100 * st.pos.riskBudget / eqNow).toFixed(2)}% of equity at the stop (limit: Half-Kelly ${(k.halfKelly * 100).toFixed(2)}% capped at ${(c.maxRiskPct * 100).toFixed(2)}%, and the ticker's ${(100 * sleeveFrac * c.maxLeverage).toFixed(0)}% share of equity)`
+                : warmup ? "warm-up period (before tradeFrom): tracked only" : "Half-Kelly is 0: no proven edge yet (shadow trade)",
+              price: entry, stop: st.pos.stop, notional, riskBudget: st.pos.riskBudget, halfKelly: k.halfKelly, equity: eqNow });
+          }
+        }
       }
-      pending = null;
-    }
-
-    // 2) intrabar stop (gap-through fills at the open)
-    if (pos && c.stopMode !== "close") {
-      const hit = pos.side > 0 ? bar.low <= pos.stop : bar.high >= pos.stop;
-      if (hit) {
-        const px = pos.side > 0 ? Math.min(bar.open, pos.stop) : Math.max(bar.open, pos.stop);
-        closePos(i, px, "stop");
+      if (st.pos && c.stopMode !== "close") {
+        const p = st.pos, hit = p.side > 0 ? bar.low <= p.stop : bar.high >= p.stop;
+        if (hit) closePos(s, i, p.side > 0 ? Math.min(bar.open, p.stop) : Math.max(bar.open, p.stop), "stop", true);
       }
+      st.lastClose = bar.close;
     }
-
-    // 3) regime reading at this bar's close
-    if (F[i] && i - firstRow + 1 >= c.minTrain) {
-      if (i - lastFit >= c.refitEvery || !model) {
-        const start = Math.max(firstRow, i - c.trainBars + 1);
-        const rows = F.slice(start, i + 1).filter(Boolean);
-        sc = scaler(rows);
-        const X = rows.map(sc.apply);
-        const res = fit(X, 4, { restarts: c.restarts, seed: c.seed + i, warm: model && model.D === X[0].length ? model : null });
-        model = res.model;
-        // label using raw-unit state means (undo the scaling)
-        labels = labelStates(model.mu.map(m => m.map((v, d) => v * sc.sd[d] + sc.mu[d])));
-        post = forward(model, X).alpha.at(-1);
-        lastFit = i;
-        fits.push({ bar: i, time: bar.time, ll: res.ll, iterations: res.iter, labels,
-          states: model.mu.map((m, k) => ({ regime: labels[k], mean: Object.fromEntries(FEATURES.map((f, d) => [f, +(m[d] * sc.sd[d] + sc.mu[d]).toFixed(4)])),
-            persistence: +model.A[k][k].toFixed(3) })) });
-      } else {
-        post = filterStep(model, post, sc.apply(F[i]));
+    // ---- guards
+    const eq = mtm();
+    const dk = t.slice(0, 10);
+    if (dk !== dayKey) { dayStart = equityCurve.length ? equityCurve.at(-1).equity : c.startEquity; dayKey = dk; }
+    peak = Math.max(peak, eq);
+    const dailyHalt = eq / dayStart - 1 <= -c.dailyLossLimit;
+    if (dailyHalt) alerts.push({ time: t, type: "DAILY_LOSS", detail: `equity ${((eq / dayStart - 1) * 100).toFixed(2)}% today` });
+    if (!killed && c.killFrom && t >= c.killFrom) { killed = { time: t, reason: "manual kill switch" }; alerts.push({ time: t, type: "KILL_SWITCH", detail: killed.reason }); }
+    if (!killed && eq <= peak * (1 - c.maxDrawdownKill)) { killed = { time: t, reason: `drawdown ${(100 * (1 - eq / peak)).toFixed(1)}% from peak` }; alerts.push({ time: t, type: "KILL_SWITCH", detail: killed.reason }); }
+    const mi = mktIdx?.get(t);
+    if (mi !== undefined && mi >= c.macroBars) {
+      const r = mkt[mi].close / mkt[mi - c.macroBars].close - 1;
+      if (r <= -c.macroDrop) { macroUntil = ti + c.macroCooldown; alerts.push({ time: t, type: "MARKET_DROP", detail: `market ${(r * 100).toFixed(2)}% over ${c.macroBars} bar(s)` }); }
+    }
+    equityCurve.push({ time: t, equity: eq });
+    // ---- B: trailing stops and decisions for the next open
+    const open = () => syms.filter(s => S[s].pos && !S[s].pos.shadow).length + syms.filter(s => S[s].pending?.type === "enter").length;
+    for (const s of syms) {
+      const st = S[s], i = st.idx.get(t);
+      if (i === undefined) continue;
+      const bar = st.bars[i], rd = st.readings[i];
+      if (st.pos && st.ATR[i]) {
+        const p = st.pos;
+        if (p.side > 0) { p.best = Math.max(p.best, bar.close); p.stop = Math.max(p.stop, p.best - c.trailAtr * st.ATR[i]); }
+        else { p.best = Math.min(p.best, bar.close); p.stop = Math.min(p.stop, p.best + c.trailAtr * st.ATR[i]); }
       }
-      const probs = regimeProbs(post, labels);
-      const regime = REGIMES.reduce((a, b) => (probs[b] > probs[a] ? b : a));
-      readings[i] = { time: bar.time, regime, confidence: probs[regime], probs };
-      if (probs.SQUEEZE >= c.threshold) lastSqueeze = i;
+      if (!rd) continue;
+      if (rd.probs.SQUEEZE >= c.threshold) st.lastSqueeze = i;
+      if (killed) { if (st.pos) st.pending = { type: "exit", reason: "kill switch" }; continue; }
+      const d = decide(i, rd, { bars: st.bars, E: st.E, ATR: st.ATR, pos: st.pos, lastSqueeze: st.lastSqueeze, c });
+      if (d?.type === "enter") {
+        const veto = dailyHalt ? `daily loss limit (${(c.dailyLossLimit * 100).toFixed(1)}%) hit` : ti <= macroUntil ? "market drop alarm (CHIEF)"
+          : open() >= c.maxPositions ? `max open positions (${c.maxPositions})` : null;
+        if (veto) { decisions.push({ time: t, symbol: s, type: "ENTRY", setup: d.setup, confidence: d.confidence, status: "VETOED", reason: veto }); continue; }
+      }
+      st.pending = d;
     }
-
-    // 4) trailing stop update (after the close)
-    if (pos && ATR[i]) {
-      if (pos.side > 0) { pos.best = Math.max(pos.best, bar.close); pos.stop = Math.max(pos.stop, pos.best - c.trailAtr * ATR[i]); }
-      else { pos.best = Math.min(pos.best, bar.close); pos.stop = Math.min(pos.stop, pos.best + c.trailAtr * ATR[i]); }
-    }
-
-    // 5) decide for the next open
-    const rd = readings[i];
-    if (rd && i < bars.length) {
-      pending = decide(i, rd, { bars, E, ATR, pos, lastSqueeze, c });
-    }
-
-    const mtm = pos ? pos.notional * pos.side * (bar.close / pos.entry - 1) : 0;
-    equityCurve.push({ time: bar.time, equity: equity + mtm });
   }
+  const perSymbol = Object.fromEntries(syms.map(s => [s, { readings: S[s].readings, fits: S[s].fits, openPosition: S[s].pos, nextAction: S[s].pending,
+    lastReading: S[s].readings.at(-1), lastBar: S[s].bars.at(-1) }]));
+  return { config: c, symbols: syms, perSymbol, trades, decisions, alerts, killed, equityCurve, equity: equityCurve.at(-1)?.equity ?? equity };
+}
 
-  return { config: c, closes: bars.map(b => b.close), readings, trades, equityCurve, fits, equity, openPosition: pos, nextAction: pending, lastReading: readings.at(-1) };
+/**
+ * Single-asset walk-forward run (the market monitor defaults to the asset itself). Returns the
+ * readings, trades (including zero-size shadow trades), decisions, equity curve and the decision
+ * on the last bar.
+ */
+export function run(bars, cfg = {}) {
+  const sym = cfg.symbol ?? "ASSET";
+  const r = runPortfolio({ [sym]: bars }, cfg.marketBars ? cfg : { marketSymbol: sym, ...cfg });
+  const p = r.perSymbol[sym];
+  return { config: r.config, closes: bars.map(b => b.close), readings: p.readings, fits: p.fits, trades: r.trades, decisions: r.decisions,
+    alerts: r.alerts, killed: r.killed, equityCurve: r.equityCurve, equity: r.equity, openPosition: p.openPosition, nextAction: p.nextAction, lastReading: p.lastReading };
 }
 
 /** Trading rules for one bar. Returns {type:"enter"|"exit", ...} or null. */
@@ -292,10 +387,13 @@ export function decide(i, rd, { bars, E, ATR, pos, lastSqueeze, c }) {
 }
 
 // ------------------------------------------------------------------ reporting
+/** Performance summary for run() or runPortfolio() results. */
 export function summarize(result, barsPerYear = 365) {
-  const { trades, equityCurve, readings, config } = result;
+  const { trades, equityCurve, config } = result;
+  const allReadings = result.readings ?? Object.values(result.perSymbol).flatMap(p => p.readings);
+  const firstTime = allReadings.filter(Boolean).map(r => r.time).sort()[0];
+  const start = firstTime ? equityCurve.findIndex(e => e.time >= firstTime) : -1;
   const eq = equityCurve.map(e => e.equity);
-  const start = readings.findIndex(r => r);
   const live = start >= 0 ? eq.slice(start) : eq;
   const rets = live.slice(1).map((v, i) => v / live[i] - 1);
   let peak = -Infinity, maxDD = 0;
@@ -312,17 +410,26 @@ export function summarize(result, barsPerYear = 365) {
   for (const s of Object.values(bySetup)) { s.winRate = s.wins / s.trades; s.avgRet /= s.trades; }
   const time = Object.fromEntries(REGIMES.map(r => [r, 0]));
   let confident = 0, n = 0;
-  for (const r of readings) if (r) { n++; time[r.regime]++; if (r.confidence >= config.threshold) confident++; }
+  for (const r of allReadings) if (r) { n++; time[r.regime]++; if (r.confidence >= config.threshold) confident++; }
   for (const r of REGIMES) time[r] = n ? time[r] / n : 0;
-  const closes = result.closes;
+  const closes = result.closes, firstBar = start >= 0 && closes ? result.readings.findIndex(r => r) : -1;
+  const entries = (result.decisions || []).filter(d => d.type === "ENTRY");
+  const count = st => entries.filter(d => d.status === st).length;
+  const vetoReasons = {};
+  for (const d of entries) if (d.status === "VETOED") { const k = d.reason.replace(/ \(.*\)/, ""); vetoReasons[k] = (vetoReasons[k] || 0) + 1; }
+  const wins = real.filter(t => t.ret > 0), losses = real.filter(t => t.ret <= 0);
   return {
     totalReturn: total,
     cagr: years > 0 ? (1 + total) ** (1 / years) - 1 : null,
     sharpe: sd > 0 ? (mean(rets) / sd) * Math.sqrt(barsPerYear) : null,
     maxDrawdown: maxDD,
-    buyAndHold: closes && start >= 0 ? closes.at(-1) / closes[start] - 1 : null,
+    buyAndHold: firstBar >= 0 ? closes.at(-1) / closes[firstBar] - 1 : null,
     trades: trades.length, sizedTrades: real.length,
-    winRate: real.length ? real.filter(t => t.ret > 0).length / real.length : null,
+    winRate: real.length ? wins.length / real.length : null,
+    avgWin: wins.length ? mean(wins.map(t => t.pnl)) : null, avgLoss: losses.length ? mean(losses.map(t => t.pnl)) : null,
+    fees: real.reduce((a, t) => a + t.fees, 0),
+    signals: { accepted: count("ACCEPTED"), skipped: count("SKIPPED"), vetoed: count("VETOED"), vetoReasons },
+    killed: result.killed ?? null,
     bySetup, timeInRegime: time, confidentShare: n ? confident / n : 0,
   };
 }

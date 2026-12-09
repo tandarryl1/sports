@@ -1,0 +1,13 @@
+timestamp,wallet_label,token,side,size_usd,evidence_url,source
+2026-01-05 01:00:00+00:00,Demo wallet A,ALPHA,buy,2500,synthetic://demo/alpha/0,SYNTHETIC-DEMO
+2026-01-05 05:00:00+00:00,Demo wallet B,RUGX,buy,3000,synthetic://demo/rugx/1,SYNTHETIC-DEMO
+2026-01-05 07:30:00+00:00,Demo wallet C,NOHOLD,buy,1200,synthetic://demo/nohold/2,SYNTHETIC-DEMO
+2026-01-05 10:00:00+00:00,Demo wallet A,STALE,buy,1800,synthetic://demo/stale/3,SYNTHETIC-DEMO
+2026-01-05 12:00:00+00:00,Demo wallet D,ALPHA,sell,4000,synthetic://demo/alpha/4,SYNTHETIC-DEMO
+2026-01-05 14:05:00+00:00,Demo wallet A,BETA,buy,2200,synthetic://demo/beta/5,SYNTHETIC-DEMO
+2026-01-06 02:00:00+00:00,Demo wallet B,GAMMA,buy,1500,synthetic://demo/gamma/6,SYNTHETIC-DEMO
+2026-01-06 06:00:00+00:00,Demo wallet C,DELTA,buy,900,synthetic://demo/delta/7,SYNTHETIC-DEMO
+2026-01-06 08:00:00+00:00,Demo wallet E,ALPHA,buy,40,synthetic://demo/alpha/8,SYNTHETIC-DEMO
+2026-01-06 10:00:00+00:00,Demo wallet A,EPSILON,buy,2000,synthetic://demo/epsilon/9,SYNTHETIC-DEMO
+2026-01-06 10:30:00+00:00,Demo wallet D,ZETA,buy,1700,synthetic://demo/zeta/10,SYNTHETIC-DEMO
+2026-01-06 18:00:00+00:00,Demo wallet E,BETA,buy,75,synthetic://demo/beta/11,SYNTHETIC-DEMO

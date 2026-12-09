@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fit, forward, filterStep, rng } from "../scripts/hmm/hmm.mjs";
-import { kelly, positionSize, labelStates, regimeProbs, run, synthetic, decide, REGIMES } from "../scripts/hmm/bot.mjs";
+import { kelly, positionSize, lossPerDollar, labelStates, regimeProbs, run, runPortfolio, summarize, synthetic, decide, REGIMES, DEFAULTS } from "../scripts/hmm/bot.mjs";
 import { parseCsv } from "../scripts/hmm-bot.mjs";
 
 function gaussianSeries(seed = 3) {
@@ -69,10 +69,11 @@ test("Half-Kelly", () => {
   assert.ok(kelly([0.05, 0.05, -0.01]).halfKelly < kelly([0.05, 0.05, -0.01], { priorN: 0 }).halfKelly);
   // negative edge → no position
   assert.equal(kelly([...Array(30).fill(-0.02), ...Array(10).fill(0.02)]).halfKelly, 0);
-  // risk 10% of equity with a 5% stop → 2× notional, capped by leverage
-  assert.equal(positionSize(10000, 0.1, 0.05, 3), 20000);
-  assert.equal(positionSize(10000, 0.1, 0.05, 1), 10000);
-  assert.equal(positionSize(10000, 0, 0.05, 1), 0);
+  // risk 1% of equity with a 5% loss per $ at the stop → $2,000 notional; capped by the sleeve
+  assert.equal(positionSize(10000, 0.01, 0.05), 2000);
+  assert.equal(positionSize(10000, 0.01, 0.05, 1500), 1500);
+  assert.equal(positionSize(10000, 0, 0.05), 0);
+  assert.equal(positionSize(10000, 0.01, NaN), 0);
 });
 
 test("no entries below the 80% confidence threshold, and chop exits", () => {
@@ -124,21 +125,82 @@ test("stock plan: Yahoo parsing drops an unfinished session", async () => {
   assert.equal(parseYahoo(json, (t0 + day + 30000) * 1000).length, 2);
 });
 
-test("stock plan: long-only, close-checked stops, actions follow the engine", async () => {
-  const { planFor, STOCK_CONFIG } = await import("../scripts/hmm-stocks.mjs");
-  const { bars } = synthetic(1200, 23);
-  const res = run(bars, { ...STOCK_CONFIG, restarts: 2 });
-  assert.ok(res.trades.every(t => t.side === "long"));
-  assert.ok(res.trades.filter(t => t.reason === "stop").every(t => {
-    const i = bars.findIndex(b => b.time === t.exitTime); return Math.abs(t.exit - bars[i].open) < 1e-9; // exit at the next open
-  }));
-  const p = planFor("TEST", res, bars);
-  assert.ok(["BUY", "HOLD", "SELL", "SKIP", "FLAT"].includes(p.action));
-  if (p.action === "BUY") { assert.ok(p.weight > 0 && p.weight <= 1 && p.stop < p.close && p.signalConfidence !== undefined); }
-  if (p.action === "HOLD") assert.ok(p.weight > 0 && p.weight <= 1);
-  // replay each bar's plan: any BUY must come from a ≥ 80% regime or an armed squeeze breakout
-  for (let n = 900; n < 1200; n += 25) {
-    const r = run(bars.slice(0, n), { ...STOCK_CONFIG, restarts: 2 }), q = planFor("T", r, bars.slice(0, n));
-    if (q.action === "BUY" && q.setup === "TREND_UP") assert.ok(q.probs.TREND_UP >= 0.8);
+// ---------------------------------------------------------------- SIZER / GUARD / CHIEF
+const flat = (n, px = 100, t0 = Date.UTC(2021, 0, 1)) => Array.from({ length: n }, (_, i) => ({ time: new Date(t0 + i * 864e5).toISOString(), open: px, high: px * 1.01, low: px * 0.99, close: px }));
+
+test("SIZER: a stop-out never loses more than 1% of equity, after costs", () => {
+  const { bars } = synthetic(1500, 23);
+  const res = run(bars, { restarts: 2, kellyPriorN: 0 });
+  const sized = res.trades.filter(t => !t.shadow);
+  assert.ok(sized.length > 5);
+  for (const d of res.decisions.filter(d => d.status === "ACCEPTED")) assert.ok(d.riskBudget <= 0.01 * d.equity + 1e-9);
+  for (const t of sized) assert.ok(t.riskBudget > 0 && t.riskBudget <= 0.01 * t.entryEquity + 1e-9);
+  // and a closed stop-out lost about that much, not the whole position
+  for (const t of sized.filter(t => t.reason === "stop")) assert.ok(-t.pnl < 0.03 * t.entryEquity);
+  const c = { ...DEFAULTS };
+  assert.ok(Math.abs(lossPerDollar(0.04, c) - (0.04 + (20 + 10 + 25) / 1e4)) < 1e-12);
+});
+
+test("SIZER: risk budget = min(Half-Kelly, 1%) and stop fills pay the gap", () => {
+  const { bars } = synthetic(1500, 23);
+  const res = run(bars, { restarts: 2 });
+  for (const d of res.decisions.filter(d => d.status === "ACCEPTED")) {
+    const budget = Math.min(d.halfKelly, 0.01) * d.equity;
+    assert.ok(d.notional > 0 && d.riskBudget <= budget + 1e-9);
   }
+  for (const t of res.trades.filter(t => t.reason === "stop" && t.side === "long")) {
+    const bar = bars.find(b => b.time === t.exitTime);
+    assert.ok(t.exit < Math.min(bar.open, bar.high)); // filled below the stop/open: slippage + gap
+  }
+});
+
+test("GUARD: daily loss limit vetoes new entries", () => {
+  const { bars } = synthetic(1500, 23);
+  const res = run(bars, { restarts: 2, dailyLossLimit: 0.002, kellyPriorN: 0 });
+  const vetoed = res.decisions.filter(d => d.status === "VETOED" && /daily loss/.test(d.reason));
+  assert.ok(vetoed.length > 0);
+  for (const v of vetoed) assert.ok(res.alerts.some(a => a.time === v.time && a.type === "DAILY_LOSS"));
+});
+
+test("GUARD: kill switch flattens and blocks every later entry", () => {
+  const { bars } = synthetic(1500, 23);
+  const killFrom = bars[1100].time;
+  const res = run(bars, { restarts: 2, killFrom });
+  assert.equal(res.killed.reason, "manual kill switch");
+  assert.ok(!res.decisions.some(d => d.time > killFrom && ["ACCEPTED", "SKIPPED"].includes(d.status)));
+  assert.equal(res.openPosition, null);
+  assert.ok(!res.trades.some(t => t.entryTime > killFrom));
+  // automatic: a tiny drawdown limit trips it
+  const auto = run(bars, { restarts: 2, maxDrawdownKill: 0.001, kellyPriorN: 0 });
+  assert.match(auto.killed?.reason ?? "", /drawdown/);
+});
+
+test("CHIEF: a market drop vetoes entries for the cooldown", () => {
+  const { bars } = synthetic(1500, 23);
+  const mkt = bars.map(b => ({ ...b }));
+  // crash the market series every 20 bars
+  for (let i = 400; i < mkt.length; i += 20) mkt[i] = { ...mkt[i], close: mkt[i - 1].close * 0.95 };
+  const res = run(bars, { restarts: 2, marketBars: mkt, macroCooldown: 5 });
+  const v = res.decisions.filter(d => d.status === "VETOED" && /market drop/.test(d.reason));
+  assert.ok(v.length > 0);
+  const base = run(bars, { restarts: 2, marketBars: bars, macroDrop: 1 });
+  assert.ok(!base.decisions.some(d => /market drop/.test(d.reason || "")));
+});
+
+test("portfolio: one position per ticker, sleeves cap notional, decisions logged", () => {
+  const a = synthetic(1200, 23).bars, b = synthetic(1200, 11).bars;
+  const res = runPortfolio({ AAA: a, BBB: b }, { restarts: 2, allowShort: false, kellyPriorN: 0 });
+  for (const sym of ["AAA", "BBB"]) {
+    const ts = res.trades.filter(t => t.symbol === sym);
+    for (let k = 1; k < ts.length; k++) assert.ok(ts[k].entryTime >= ts[k - 1].exitTime); // never two at once
+  }
+  for (const d of res.decisions.filter(d => d.status === "ACCEPTED")) {
+    const eq = res.equityCurve.find(e => e.time >= d.time)?.equity ?? 1e9;
+    assert.ok(d.notional <= eq * 0.5 * 1.05); // ≤ half the equity: the ticker's sleeve
+  }
+  assert.ok(res.trades.every(t => t.side === "long"));
+  const s = summarize(res, 365);
+  assert.equal(s.signals.accepted + s.signals.skipped, res.decisions.filter(d => d.type === "ENTRY" && d.status !== "VETOED").length);
+  const one = runPortfolio({ AAA: a, BBB: b }, { restarts: 2, allowShort: false, kellyPriorN: 0, maxPositions: 1 });
+  assert.ok(one.decisions.some(d => /max open positions/.test(d.reason || "")) || one.trades.length > 0);
 });

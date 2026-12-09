@@ -97,60 +97,65 @@ FEED=nba LEAGUES=nba node scripts/kalshi-latency.mjs
 `.github/workflows/crypto-bot.yml` runs it for about 5h40m every 6 hours. While running it pushes a snapshot to the `live-crypto` branch every 2 minutes, which the app's **Crypto Bot** tab shows next to live Coinbase prices. Each session is committed to `site/crypto/`. Settings: `EDGE`, `QTY`, `MAX_PER_EVENT`, `JUMP_BPS`, `ASSETS`.
 
 ## HMM Regime Bot
-`scripts/hmm-bot.mjs` is a paper-only trading bot. It never places orders. A 4-state **hidden Markov model** sorts the market into one of four regimes, and each regime has its own playbook:
+**PAPER TRADING ONLY: no broker connection, no real orders, no real returns.** `scripts/hmm-bot.mjs` (crypto) and `scripts/hmm-stocks.mjs` (stocks) use a 4-state **hidden Markov model** to sort the market into one of four regimes:
 
 | Regime | What the bot does |
 |---|---|
 | **TREND UP** | Looks for longs: enters when the regime is confirmed and price is above its 20-bar EMA. |
-| **TREND DOWN** | Looks for shorts: enters when the regime is confirmed and price is below its 20-bar EMA. |
+| **TREND DOWN** | Looks for shorts (crypto only): enters when the regime is confirmed and price is below its 20-bar EMA. For stocks it means stay in cash. |
 | **CHOP** | Sideways market: no new entries, and any open trade is closed. |
 | **SQUEEZE** | Volatility compression: arms a breakout trade. If price closes beyond the prior 20-bar high or low within 5 bars, it enters in that direction. |
 
-- **Model:** a Gaussian HMM with diagonal covariances, fitted by Baum–Welch with k-means++ starts and several restarts (`scripts/hmm/hmm.mjs`). It reads five features: 20-bar momentum (t-stat), 5-bar momentum, Kaufman efficiency ratio, Bollinger bandwidth against its 120-bar median, and volatility against its 120-bar median. Hidden states are named by matching their mean features to the regimes (highest momentum → TREND UP, tightest bands → SQUEEZE, and so on).
-- **80% confidence gate:** a regime can trigger an entry, or force an exit, only when its *filtered* probability is ≥ 80%. Filtered probability uses only data up to the current bar. Change the gate with `--threshold`.
-- **Half-Kelly sizing:** for each setup, the bot looks at its last 100 closed trades and computes f* = p − (1 − p)/b, where p is the win rate and b is average win ÷ average loss. It then risks **f*/2** of equity, so notional = equity × f*/2 ÷ stop distance, capped at `--max-leverage` (default 1×).
-  - p and b are shrunk toward a break-even prior worth 10 trades, so a new setup starts at size 0.
-  - Trades at size 0 are tracked as *shadow* trades, so the setup's statistics still build up. Once it shows an edge, it gets capital.
-- **Exits:** initial stop at 2 ATR, trailing stop at 3 ATR, a confident CHOP or opposite-trend reading, or 60 bars.
-- **No look-ahead:** the HMM is refit every 50 bars on the last 750, and fills happen at the next bar's open, with 10 bps cost per side. A test checks that a shorter history gives identical readings and trades.
+- **Model:** a Gaussian HMM with diagonal covariances, fitted by Baum–Welch with k-means++ starts and several restarts (`scripts/hmm/hmm.mjs`). It reads five features: 20-bar momentum, 5-bar momentum, efficiency ratio, Bollinger bandwidth against its 120-bar median, and volatility against its 120-bar median. Hidden states are named by matching their mean features to the regimes.
+- **80% confidence gate:** a regime can open or close a trade only when its *filtered* probability is ≥ 80%. Filtered probability uses only data up to the current bar.
+
+### Risk rules (enforced in code, `scripts/hmm/bot.mjs`)
+| Rule | What it does | Default |
+|---|---|---|
+| **SIZER** | Risk per trade = min(Half-Kelly, **1%** of equity). Notional = equity × risk ÷ (stop distance + fees + slippage + stop gap). Each ticker is also capped at its equal share of equity. Half-Kelly is f* ÷ 2, where f* = p − (1 − p)/b, from the setup's last 100 closed trades, shrunk toward break-even. A setup with no proven edge gets size 0 and is tracked as a *shadow* trade. | 1% |
+| **GUARD** | **Daily loss shutdown:** no new entries once equity falls 3% in a day. **Kill switch:** manual, or automatic at a 20% drawdown from peak; it closes everything at the next open and blocks all entries. Entries with a missing stop or ATR are rejected. | 3% / 20% |
+| **CHIEF** | **Market monitor:** a drop of ≥ 2.5% in one bar (SPY for stocks, the coin itself for crypto) vetoes new entries for 3 bars. | −2.5% |
+| **Costs** | Fees plus adverse slippage on every fill. Stop fills pay an extra gap, and a stop that gaps through fills at the open, so a stop never guarantees the planned loss. | 10 / 5 / 25 bps (crypto); 2 / 5 / 25 bps (stocks) |
+| **Positions** | At most one position per ticker. | |
+
+Every entry signal is logged as **ACCEPTED**, **SKIPPED** (no edge yet) or **VETOED** (with the rule that blocked it), and every exit is logged too. Fills happen at the next bar's open, and the HMM is refit every 50 bars on the last 750. A test checks that a shorter history gives identical readings and trades.
 
 ```sh
-node scripts/hmm-bot.mjs                                   # current regime + next action, BTC-USD daily from Coinbase
-node scripts/hmm-bot.mjs --mode backtest --out report.json # walk-forward backtest
-node scripts/hmm-bot.mjs --symbol ETH-USD --granularity 3600
+node scripts/hmm-bot.mjs                                   # crypto: current regime + next action, BTC-USD daily (Coinbase)
+node scripts/hmm-bot.mjs --mode backtest --out report.json # walk-forward backtest with signal / veto counts
 node scripts/hmm-bot.mjs --csv prices.csv --no-short       # any market: time,open,high,low,close
-node scripts/hmm-bot.mjs --synthetic --mode backtest       # offline demo on a simulated regime-switching market
+node scripts/hmm-bot.mjs --synthetic --mode backtest       # offline demo on a simulated market
+#   rule settings: --max-risk 0.01  --daily-loss 0.03  --macro-drop 0.025  --threshold 0.8
 ```
-HMM posteriors are often very confident (on simulated data, more than 90% of bars clear 80%). Treat the gate as a minimum, not a guarantee. Backtests are not live results.
 
-### Trading stocks on Robinhood
-`robinhood/trader.py` runs the HMM bot on **SPY, QQQ, IWM, AAPL, MSFT, NVDA, AMZN, GOOGL, META and TSLA**. Change the list with `--tickers`.
-
-- **Each run:** it fetches daily prices (Yahoo Finance) and builds today's plan with `scripts/hmm-stocks.mjs`. It then compares the plan with what the bot holds at Robinhood and places the orders needed to match.
-- **Long-only:** Robinhood can't short stocks, so TREND DOWN and CHOP mean exit and stay in cash.
-- **Entries:** TREND UP (≥ 80% confidence, price above its 20-day EMA) and SQUEEZE breakouts to the upside.
-- **Sizing:** each ticker gets an equal share of `--capital`. The plan's Half-Kelly weight sets how much of that share to buy, so the bot never uses margin.
-- **Stops:**
-  - **Default:** buys fractional shares by dollar amount. Robinhood has no stop orders on fractional shares, so the trailing stop is checked on each daily close, and the backtest uses the same rule.
-  - **`--whole-shares`:** buys whole shares and keeps a real GTC stop-loss order at Robinhood, raised as the trailing stop moves up.
-- **Your own shares are safe:** the bot only sells shares it bought itself. It tracks them in `robinhood/state.json`, so shares you already own are never touched.
-
-> ⚠️ **Unofficial API.** Robinhood has no official stock-trading API. This uses the community `robin_stocks` library, which signs in as you. It can break without notice, and Robinhood may restrict accounts it sees as automated. Start with the dry run, then a small `--capital`. Nothing here is financial advice.
+### Paper stock account
+`scripts/hmm-stocks.mjs` runs a forward **paper** account on **SPY, QQQ, IWM, AAPL, MSFT, NVDA, AMZN, GOOGL, META and TSLA** (change with `--tickers`), using daily prices from Yahoo Finance. It's long-only, with one position per ticker.
 
 ```sh
-pip install -r robinhood/requirements.txt          # Python 3.9+, and Node 22 for the model
-python robinhood/trader.py --offline               # dry run, no login
-python robinhood/trader.py                         # dry run against your real account (read-only)
-python robinhood/trader.py --live --capital 5000   # real orders, using at most $5,000
-python robinhood/trader.py --live --capital 5000 --whole-shares --max-order 1000
+node scripts/hmm-stocks.mjs                    # first run opens a $10,000 paper account (--balance), then run it daily
+node scripts/hmm-stocks.mjs --kill             # emergency kill switch: flatten at the next open, stop trading
+node scripts/hmm-stocks.mjs --csv-dir data/    # offline: data/SPY.csv, data/QQQ.csv, ...
 ```
-- **Login:** set `RH_USERNAME` and `RH_PASSWORD`. Also set `RH_MFA_SECRET`, your authenticator setup key, if you use 2FA through an app. The first login may need approval in the Robinhood app; after that, `robin_stocks` reuses the saved session.
-- **When orders go out:** live orders are only sent during regular hours, from 5 minutes after the open to 15 minutes before the close. Run it once each trading morning. For example, with cron on your computer (assuming its clock is on Eastern time):
-  ```
-  45 9 * * 1-5  cd /path/to/sports && python3 robinhood/trader.py --live --capital 5000 >> robinhood/cron.log 2>&1
-  ```
-- **Files:** every order is appended to `robinhood/trades.log`.
-- **Tests:** `python3 -m unittest discover robinhood`.
+- **When it trades:** the account trades only on days after it was created. Earlier history trains the HMM and builds each setup's Half-Kelly record.
+- **Each run prints:** paper equity, open positions with their stops, what happens at the next open, and today's alerts and vetoes. It also prints a full-history backtest of the same rules, labelled SIMULATED.
+- **Files in `paper/`** (not committed):
+  - `account.json` (start date, balance, kill switch)
+  - `ledger.jsonl` (every new decision and alert, appended each run)
+  - `report.json`
+
+Run it once a day after the US close, around 4:30pm ET.
+
+> Simulated results are not live results. Paper fills ignore queue position, partial fills and real liquidity. Nothing here is financial advice.
+
+## 12 Desk Lab (paper-trading research desk)
+`desk/` is a separate, local **Python/Streamlit** app built from the guide's five rules: **COPY WATCHER, HOLDER WATCH, SIZER, GUARD, CHIEF**. Twelve deterministic research roles screen crypto wallet-activity alerts, and the paper trades start from a $64 virtual balance.
+- **Paper only:** no exchange, wallet or order code. Every result is SIMULATED.
+- **Includes:** a labelled synthetic demo dataset, a rejected-versus-approved walk-through, a BTC crash alarm that needs operator acknowledgement, a kill switch, a decision trace for every candidate, a copy-everything baseline, and CSV/JSON exports.
+- **Docs and screenshot:** setup, rules and tests are in [`desk/README.md`](desk/README.md); a screenshot is in `desk/docs/dashboard.png`.
+
+```sh
+cd desk && pip install -r requirements.txt && python -m pytest -q && streamlit run app.py
+```
 
 ## Deploy
 `.github/workflows/pages.yml` fetches fresh data every 3 hours (and on every push to `main`) and publishes `site/` to GitHub Pages.

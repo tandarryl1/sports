@@ -1,31 +1,36 @@
 #!/usr/bin/env node
 /**
- * Daily stock plan for the HMM regime bot (long-only, for Robinhood).
+ * HMM regime bot — PAPER stock account. PAPER TRADING ONLY: no broker, no login, no real orders.
  *
- * For each ticker: fetch daily bars (Yahoo Finance chart API, split-adjusted), drop today's bar if
- * the session is still open, run the walk-forward HMM engine, and turn its state into an order
- * plan for the next session:
- *   BUY   a fresh TREND_UP or SQUEEZE breakout entry, ≥ 80% confidence, Half-Kelly weight > 0
- *   HOLD  the bot is in a trade; keep it and move the stop to `stop`
- *   SELL  exit (CHOP, regime flipped down, stop crossed on the close, or max hold)
- *   SKIP  an entry signal whose setup has no proven edge yet (Half-Kelly = 0): tracked, not traded
- *   FLAT  nothing to do
- * `weight` is the fraction of the ticker's capital sleeve to hold.
- * Robinhood can't short stocks, so TREND_DOWN means "be in cash".
+ * Each run fetches daily bars (Yahoo Finance chart API, split-adjusted), runs the walk-forward
+ * HMM portfolio engine across all tickers (one position per ticker, long-only), and keeps a
+ * forward paper account in paper/:
+ *   paper/account.json   start date, starting balance, kill switch
+ *   paper/ledger.jsonl   every new decision (ACCEPTED / SKIPPED / VETOED / EXIT) and alert, appended
+ *   paper/report.json    full state of the latest run
+ * The account only trades bars after the day it was created; earlier history is used to train
+ * the HMM and to build each setup's Half-Kelly statistics (as zero-size shadow trades).
  *
- *   node scripts/hmm-stocks.mjs                       # default tickers, writes robinhood/plan.json
- *   node scripts/hmm-stocks.mjs --tickers SPY,QQQ --out plan.json
- *   node scripts/hmm-stocks.mjs --csv-dir data/       # offline: data/SPY.csv, data/QQQ.csv, ...
- *   node scripts/hmm-stocks.mjs --stop-mode intrabar  # when real stop orders rest at the broker (--whole-shares)
+ * Rules (see scripts/hmm/bot.mjs):
+ *   regime ≥ 80% confidence to enter;  SIZER  min(Half-Kelly, 1%) of equity at risk per position;
+ *   GUARD  3% daily loss shutdown, kill switch (manual --kill, or automatic at a 20% drawdown);
+ *   CHIEF  SPY down ≥ 2.5% in a day vetoes new entries for 3 days.
+ *
+ *   node scripts/hmm-stocks.mjs                        # update the paper account
+ *   node scripts/hmm-stocks.mjs --tickers SPY,QQQ --balance 10000
+ *   node scripts/hmm-stocks.mjs --csv-dir data/        # offline: data/SPY.csv, ...
+ *   node scripts/hmm-stocks.mjs --kill                 # emergency stop: flatten and stop trading
  */
 import { parseArgs } from "node:util";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile, appendFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import path from "node:path";
-import { run, summarize, kelly, positionSize, DEFAULTS } from "./hmm/bot.mjs";
+import { runPortfolio, regimeReadings, summarize, DEFAULTS } from "./hmm/bot.mjs";
 import { parseCsv } from "./hmm-bot.mjs";
 
 export const DEFAULT_TICKERS = ["SPY", "QQQ", "IWM", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA"];
-export const STOCK_CONFIG = { allowShort: false, costBps: 5, stopMode: "close" };
+export const STOCK_CONFIG = { allowShort: false, costBps: 2, slippageBps: 5, stopSlippageBps: 25, stopMode: "intrabar" };
+export const MARKET = "SPY";
 
 /** Parse a Yahoo chart response into closed daily bars. */
 export function parseYahoo(json, now = Date.now()) {
@@ -52,55 +57,94 @@ async function yahooBars(symbol) {
   }
 }
 
-/** Turn an engine run into tomorrow's instruction for one ticker. */
-export function planFor(symbol, res, bars) {
-  const c = res.config, last = res.lastReading, bar = bars.at(-1), na = res.nextAction, pos = res.openPosition;
-  const base = { symbol, asOf: bar.time, close: bar.close, regime: last?.regime ?? null, confidence: last?.confidence ?? null, probs: last?.probs ?? null };
-  if (!last) return { ...base, action: "FLAT", weight: 0, reason: "not enough history" };
-  if (na?.type === "exit") return { ...base, action: "SELL", weight: 0, reason: na.reason, setup: pos?.setup, shadow: pos?.notional === 0 };
-  if (na?.type === "enter") {
-    const hist = res.trades.filter(t => t.setup === na.setup).slice(-c.kellyWindow).map(t => t.ret);
-    const k = kelly(hist, { priorN: c.kellyPriorN });
-    const stop = bar.close - c.stopAtr * na.atr;
-    const weight = positionSize(1, k.halfKelly, (bar.close - stop) / bar.close, c.maxLeverage);
-    return { ...base, action: weight > 0 ? "BUY" : "SKIP", weight, stop, setup: na.setup, signalConfidence: na.confidence,
-      kelly: { trades: k.n, winRate: k.winRate, payoff: k.b, fullKelly: k.kelly, halfKelly: k.halfKelly },
-      reason: weight > 0 ? `${na.setup} signal` : `${na.setup} signal, but Half-Kelly is 0 (no proven edge yet)` };
+const nextDay = d => new Date(Date.parse(d.slice(0, 10)) + 864e5).toISOString().slice(0, 10);
+
+/** Positions, pending orders and today's events from a portfolio run. */
+export function accountView(res) {
+  const positions = [], next = [];
+  for (const s of res.symbols) {
+    const p = res.perSymbol[s], last = p.lastBar;
+    if (p.openPosition && !p.openPosition.shadow) {
+      const o = p.openPosition;
+      positions.push({ symbol: s, setup: o.setup, entry: o.entry, stop: o.stop, notional: o.notional,
+        close: last.close, unrealized: o.notional * (last.close / o.entry - 1), riskBudget: o.riskBudget });
+    }
+    if (p.nextAction) next.push({ symbol: s, ...p.nextAction });
   }
-  if (pos) {
-    const weight = pos.entryEquity > 0 ? pos.notional / pos.entryEquity : 0;
-    return { ...base, action: weight > 0 ? "HOLD" : "FLAT", weight, stop: pos.stop, setup: pos.setup, entry: pos.entry,
-      entryDate: bars[pos.entryBar].time, reason: weight > 0 ? "in trade" : "shadow trade (not sized)" };
-  }
-  return { ...base, action: "FLAT", weight: 0, reason: last.confidence < c.threshold ? "no regime ≥ threshold" : `${last.regime}: no entry` };
+  return { positions, next };
 }
 
 async function main() {
   const { values: o } = parseArgs({ options: {
-    tickers: { type: "string" }, out: { type: "string", default: "robinhood/plan.json" }, "csv-dir": { type: "string" },
-    threshold: { type: "string", default: String(DEFAULTS.threshold) }, "stop-mode": { type: "string", default: STOCK_CONFIG.stopMode },
+    tickers: { type: "string" }, "csv-dir": { type: "string" }, dir: { type: "string", default: "paper" },
+    balance: { type: "string", default: "10000" }, threshold: { type: "string", default: String(DEFAULTS.threshold) },
+    kill: { type: "boolean", default: false },
   } });
   const tickers = (o.tickers ? o.tickers.split(",") : DEFAULT_TICKERS).map(s => s.trim().toUpperCase()).filter(Boolean);
-  const cfg = { ...STOCK_CONFIG, threshold: +o.threshold, stopMode: o["stop-mode"] };
-  const plans = [], errors = [];
-  for (const sym of tickers) {
+  const load = sym => (o["csv-dir"] ? readFile(path.join(o["csv-dir"], `${sym}.csv`), "utf8").then(parseCsv) : yahooBars(sym));
+
+  const series = {}, errors = [];
+  for (const sym of new Set([...tickers, MARKET])) {
     try {
-      const bars = o["csv-dir"] ? parseCsv(await readFile(path.join(o["csv-dir"], `${sym}.csv`), "utf8")) : await yahooBars(sym);
+      const bars = await load(sym);
       if (bars.length < 450) throw new Error(`only ${bars.length} bars`);
-      const res = run(bars, cfg);
-      const s = summarize(res, 252);
-      plans.push({ ...planFor(sym, res, bars), backtest: { totalReturn: s.totalReturn, buyAndHold: s.buyAndHold, cagr: s.cagr, sharpe: s.sharpe,
-        maxDrawdown: s.maxDrawdown, trades: s.trades, sizedTrades: s.sizedTrades, winRate: s.winRate } });
+      series[sym] = bars;
     } catch (e) { errors.push({ symbol: sym, error: e.message }); }
   }
-  const pct = x => (x == null ? "–" : `${(x * 100).toFixed(0)}%`);
-  console.log("Ticker  As of       Regime      Conf  Action  Weight  Stop      Backtest (B&H)    Reason");
-  for (const p of plans) console.log(`${p.symbol.padEnd(7)} ${p.asOf}  ${(p.regime ?? "–").padEnd(10)} ${pct(p.confidence).padStart(5)}  ${p.action.padEnd(6)} ${pct(p.weight).padStart(6)}  ${p.stop ? p.stop.toFixed(2).padStart(8) : "       –"}  ${pct(p.backtest.totalReturn).padStart(6)} (${pct(p.backtest.buyAndHold)})`.padEnd(88) + `  ${p.reason}`);
-  for (const e of errors) console.log(`${e.symbol.padEnd(7)} ERROR ${e.error}`);
-  await mkdir(path.dirname(o.out) || ".", { recursive: true });
-  await writeFile(o.out, JSON.stringify({ generated: new Date().toISOString(), config: cfg, plans, errors }, null, 1));
-  console.log(`\nWrote ${o.out}`);
-  if (!plans.length) process.exit(1);
+  const traded = Object.fromEntries(tickers.filter(t => series[t]).map(t => [t, series[t]]));
+  if (!Object.keys(traded).length) { console.error("No price data.", errors); process.exit(1); }
+  const lastDate = Object.values(traded).map(b => b.at(-1).time).sort().at(-1);
+
+  // ---- paper account
+  await mkdir(o.dir, { recursive: true });
+  const accPath = path.join(o.dir, "account.json");
+  let acc = existsSync(accPath) ? JSON.parse(await readFile(accPath, "utf8")) : null;
+  if (!acc) {
+    acc = { created: new Date().toISOString(), tradeFrom: nextDay(lastDate), startEquity: +o.balance, tickers, killFrom: null, lastLogged: lastDate };
+    console.log(`New paper account: $${acc.startEquity.toLocaleString()} starting balance, trading from ${acc.tradeFrom}.`);
+  }
+  if (o.kill && !acc.killFrom) { acc.killFrom = lastDate; console.log(`KILL SWITCH set from ${lastDate}: positions close at the next open, no new entries.`); }
+
+  const cfg = { ...STOCK_CONFIG, threshold: +o.threshold, startEquity: acc.startEquity, marketBars: series[MARKET] ?? null };
+  const pre = Object.fromEntries(Object.entries(traded).map(([s, b]) => [s, regimeReadings(b, cfg)]));
+  const paper = runPortfolio(traded, { ...cfg, precomputed: pre, tradeFrom: acc.tradeFrom, killFrom: acc.killFrom });
+  const backtest = runPortfolio(traded, { ...cfg, precomputed: pre });
+  const ps = summarize(paper, 252), bs = summarize(backtest, 252);
+  const view = accountView(paper);
+
+  // ---- ledger: append what is new since the last run
+  const isNew = e => e.time > acc.lastLogged && e.time >= acc.tradeFrom;
+  const fresh = [...paper.decisions.filter(isNew), ...paper.alerts.filter(isNew).map(a => ({ ...a, type: "ALERT", alert: a.type }))];
+  if (fresh.length) await appendFile(path.join(o.dir, "ledger.jsonl"), fresh.map(e => JSON.stringify({ ...e, label: "SIMULATED" })).join("\n") + "\n");
+  acc.lastLogged = lastDate;
+  await writeFile(accPath, JSON.stringify(acc, null, 1));
+
+  // ---- print
+  const pct = x => (x == null ? "–" : `${(x * 100).toFixed(1)}%`), usd = x => `$${x.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+  console.log(`\n=== PAPER TRADING — NO REAL ORDERS, NO REAL RETURNS ===`);
+  console.log(`As of ${lastDate} · account started ${acc.tradeFrom} · ${tickers.length} tickers · market monitor ${MARKET}`);
+  const eq = paper.equity;
+  console.log(`Paper equity ${usd(eq)} (${pct(eq / acc.startEquity - 1)} since start)${paper.killed ? `  ·  KILLED: ${paper.killed.reason}` : ""}`);
+  console.log("\nTicker  Regime      Conf   Status");
+  for (const s of Object.keys(traded)) {
+    const r = paper.perSymbol[s].lastReading, pos = view.positions.find(p => p.symbol === s), nx = view.next.find(n => n.symbol === s);
+    const status = pos ? `LONG since ${pos.entry.toFixed(2)}, stop ${pos.stop.toFixed(2)}, ${usd(pos.notional)} (${pct(pos.unrealized / pos.notional)})` : "flat";
+    const nxt = nx ? `  →  next open: ${nx.type === "exit" ? `SELL (${nx.reason})` : `BUY ${nx.setup}`}` : "";
+    console.log(`${s.padEnd(7)} ${(r?.regime ?? "–").padEnd(10)} ${pct(r?.confidence).padStart(6)}  ${status}${nxt}`);
+  }
+  const today = paper.decisions.filter(d => d.time === lastDate), alertsToday = paper.alerts.filter(a => a.time === lastDate);
+  for (const a of alertsToday) console.log(`  ALERT ${a.type}: ${a.detail}`);
+  for (const d of today) console.log(`  ${d.type} ${d.symbol} ${d.status}${d.reason ? `: ${d.reason}` : ""}`);
+  console.log(`\nBacktest of the same rules over the full history (SIMULATED): return ${pct(bs.totalReturn)}, CAGR ${pct(bs.cagr)}, max drawdown ${pct(bs.maxDrawdown)}, ` +
+    `${bs.sizedTrades} sized trades, win rate ${pct(bs.winRate)}; signals ${bs.signals.accepted} accepted / ${bs.signals.skipped} skipped / ${bs.signals.vetoed} vetoed`);
+  if (Object.keys(bs.signals.vetoReasons).length) console.log(`  vetoes: ${Object.entries(bs.signals.vetoReasons).map(([k, v]) => `${k} ×${v}`).join(", ")}`);
+  for (const e of errors) console.log(`  data error ${e.symbol}: ${e.error}`);
+
+  await writeFile(path.join(o.dir, "report.json"), JSON.stringify({ label: "PAPER TRADING — SIMULATED", asOf: lastDate, account: acc, equity: eq,
+    killed: paper.killed, positions: view.positions, nextActions: view.next, paperSummary: ps, backtestSummary: bs,
+    lastReadings: Object.fromEntries(Object.keys(traded).map(s => [s, paper.perSymbol[s].lastReading])),
+    equityCurve: paper.equityCurve.filter(e => e.time >= acc.tradeFrom), decisions: paper.decisions.filter(d => d.time >= acc.tradeFrom), alerts: paper.alerts.slice(-50), errors }, null, 1));
+  console.log(`\nLedger: ${path.join(o.dir, "ledger.jsonl")} (${fresh.length} new entries) · report: ${path.join(o.dir, "report.json")}`);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) main().catch(e => { console.error(e.message); process.exit(1); });
